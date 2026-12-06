@@ -208,26 +208,23 @@ def _warn_fused_skip(reason: str) -> None:
     )
 
 
-def _fused_metadata_ready(*tensors) -> bool:
-    """Whether the fused metadata builders can take this call unchanged.
+def _fused_metadata_ready() -> bool:
+    """Whether the fused metadata builders may run this call.
 
-    The kernels address every buffer as dense rows, so a strided view or an
-    unexpected dtype keeps the torch path rather than mis-addressing silently.
-    Capture is excluded deliberately: a first launch compiles the kernel, and
-    that host-side work cannot run inside a graph capture.
+    Capture is the only restriction left: a first launch compiles the kernel and
+    that host-side work cannot run inside a graph capture. Capture happens once
+    per bucket during warmup, so the elementwise chain there costs nothing in
+    steady state and there is no reason to pre-compile every constexpr variant.
+
+    Strided buffers and other integer dtypes are not restrictions: the kernels
+    take per-tensor strides as runtime arguments, and the wrappers assert the
+    output contract (unit innermost stride, int32 destinations) instead of
+    falling back. A silent fallback would hide a permanent slow path; a violated
+    contract would corrupt KV addressing without raising, so it must assert.
     """
     if torch.npu.is_current_stream_capturing():
         _warn_fused_skip("graph capture")
         return False
-    for tensor in tensors:
-        if tensor is None:
-            continue
-        if not tensor.is_contiguous():
-            _warn_fused_skip("non-contiguous buffer")
-            return False
-        if tensor.dtype not in (torch.bool, torch.int32, torch.int64):
-            _warn_fused_skip(f"dtype {tensor.dtype}")
-            return False
     return True
 
 
@@ -2653,14 +2650,14 @@ class LowRatioCompressAscendBackendMixin:
                 f"indices={tuple(indices.shape)} lengths={tuple(lengths.shape)} "
                 f"positions={t}"
             )
-        if _fused_metadata_ready(positions, indices, lengths, live_mask, floor):
+        if _fused_metadata_ready():
             from sglang.srt.hardware_backend.npu.attention.dsv41_win_meta import (
                 fill_window_metadata,
             )
 
             fill_window_metadata(positions, live_mask, indices, lengths, floor)
             return
-        # Strided or unexpected-dtype buffers keep the elementwise chain.
+        # Capture keeps the elementwise chain: see _fused_metadata_ready.
         _fill_window_buffers_torch(
             positions=positions,
             live_mask=live_mask,
@@ -2705,7 +2702,7 @@ class LowRatioCompressAscendBackendMixin:
                 "DSV4.1 compressed length capacity mismatch: "
                 f"dst={tuple(dst.shape)} positions={positions.numel()}"
             )
-        if _fused_metadata_ready(positions, dst, live_mask):
+        if _fused_metadata_ready():
             from sglang.srt.hardware_backend.npu.attention.dsv41_win_meta import (
                 fill_cmp_lengths,
             )
@@ -2714,7 +2711,7 @@ class LowRatioCompressAscendBackendMixin:
                 positions, live_mask, dst, ratio, int(self._dsv4_index_topk)
             )
             return
-        # Strided or unexpected-dtype buffers keep the elementwise chain.
+        # Capture keeps the elementwise chain: see _fused_metadata_ready.
         _fill_cmp_lengths_torch(
             positions=positions,
             live_mask=live_mask,
