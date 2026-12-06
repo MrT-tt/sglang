@@ -194,6 +194,87 @@ def _dsv41_mqsmla_ops():
     )
 
 
+_FUSED_METADATA_SKIP_LOGGED = set()
+
+
+def _warn_fused_skip(reason: str) -> None:
+    """Log a fallback once per reason: a silent one hides a permanent slow path."""
+    if reason in _FUSED_METADATA_SKIP_LOGGED:
+        return
+    _FUSED_METADATA_SKIP_LOGGED.add(reason)
+    logger.warning(
+        "DSV4.1 fused metadata builder skipped (%s); using the elementwise chain",
+        reason,
+    )
+
+
+def _fused_metadata_ready(*tensors) -> bool:
+    """Whether the fused metadata builders can take this call unchanged.
+
+    The kernels address every buffer as dense rows, so a strided view or an
+    unexpected dtype keeps the torch path rather than mis-addressing silently.
+    Capture is excluded deliberately: a first launch compiles the kernel, and
+    that host-side work cannot run inside a graph capture.
+    """
+    if torch.npu.is_current_stream_capturing():
+        _warn_fused_skip("graph capture")
+        return False
+    for tensor in tensors:
+        if tensor is None:
+            continue
+        if not tensor.is_contiguous():
+            _warn_fused_skip("non-contiguous buffer")
+            return False
+        if tensor.dtype not in (torch.bool, torch.int32, torch.int64):
+            _warn_fused_skip(f"dtype {tensor.dtype}")
+            return False
+    return True
+
+
+def _fill_window_buffers_torch(
+    *,
+    positions: torch.Tensor,
+    live_mask: Optional[torch.Tensor],
+    indices: torch.Tensor,
+    lengths: torch.Tensor,
+    floor: Optional[torch.Tensor] = None,
+) -> None:
+    """Elementwise fallback for buffers the fused kernel cannot address."""
+    topk = int(indices.shape[-1])
+    offsets = torch.arange(topk, dtype=positions.dtype, device=positions.device)
+    valid_len = torch.clamp(positions + 1, max=topk)
+    window_start = positions - valid_len + 1
+    if floor is not None:
+        # Bounded replay: rows older than one window back have no late-layer
+        # SWA KV, so the window is floored at seq_len - SWA_WINDOW.
+        window_start = torch.maximum(
+            window_start, floor.reshape(-1).to(window_start.dtype)
+        )
+        valid_len = torch.clamp(positions - window_start + 1, min=0)
+    if live_mask is not None:
+        valid_len = torch.where(live_mask, valid_len, torch.zeros_like(valid_len))
+    ids = window_start.unsqueeze(1) + offsets.unsqueeze(0)
+    valid = offsets.unsqueeze(0) < valid_len.unsqueeze(1)
+    ids = torch.where(valid, ids, ids.new_full((), -1))
+    indices.copy_(ids.unsqueeze(1).to(torch.int32))
+    lengths.copy_(valid_len.to(torch.int32).unsqueeze(1))
+
+
+def _fill_cmp_lengths_torch(
+    *,
+    positions: torch.Tensor,
+    live_mask: Optional[torch.Tensor],
+    dst: torch.Tensor,
+    ratio: int,
+    index_topk: int,
+) -> None:
+    """Elementwise fallback for one ratio's compressed top-k length buffer."""
+    lens = ((positions + 1) // ratio).clamp_max(index_topk)
+    if live_mask is not None:
+        lens = torch.where(live_mask, lens, torch.zeros_like(lens))
+    dst.copy_(lens.to(torch.int32).view(-1, 1))
+
+
 def _dsv41_flashmla_failfast() -> None:
     """Fail fast when the FlashMLA attention stack is missing on A5.
 
@@ -2572,24 +2653,21 @@ class LowRatioCompressAscendBackendMixin:
                 f"indices={tuple(indices.shape)} lengths={tuple(lengths.shape)} "
                 f"positions={t}"
             )
-        topk = int(indices.shape[-1])
-        offsets = torch.arange(topk, dtype=positions.dtype, device=positions.device)
-        valid_len = torch.clamp(positions + 1, max=topk)
-        window_start = positions - valid_len + 1
-        if floor is not None:
-            # Bounded replay: rows older than one window back have no late-layer
-            # SWA KV, so the window is floored at seq_len - SWA_WINDOW.
-            window_start = torch.maximum(
-                window_start, floor.reshape(-1).to(window_start.dtype)
+        if _fused_metadata_ready(positions, indices, lengths, live_mask, floor):
+            from sglang.srt.hardware_backend.npu.attention.dsv41_win_meta import (
+                fill_window_metadata,
             )
-            valid_len = torch.clamp(positions - window_start + 1, min=0)
-        if live_mask is not None:
-            valid_len = torch.where(live_mask, valid_len, torch.zeros_like(valid_len))
-        ids = window_start.unsqueeze(1) + offsets.unsqueeze(0)
-        valid = offsets.unsqueeze(0) < valid_len.unsqueeze(1)
-        ids = torch.where(valid, ids, ids.new_full((), -1))
-        indices.copy_(ids.unsqueeze(1).to(torch.int32))
-        lengths.copy_(valid_len.to(torch.int32).unsqueeze(1))
+
+            fill_window_metadata(positions, live_mask, indices, lengths, floor)
+            return
+        # Strided or unexpected-dtype buffers keep the elementwise chain.
+        _fill_window_buffers_torch(
+            positions=positions,
+            live_mask=live_mask,
+            indices=indices,
+            lengths=lengths,
+            floor=floor,
+        )
 
     def _dsv41_cmp_topk_length(self, forward_batch: ForwardBatch, ratio: int):
         """Per-query valid compressed top-k length, ``min((p+1)//ratio, index_topk)``."""
@@ -2627,10 +2705,23 @@ class LowRatioCompressAscendBackendMixin:
                 "DSV4.1 compressed length capacity mismatch: "
                 f"dst={tuple(dst.shape)} positions={positions.numel()}"
             )
-        lens = ((positions + 1) // ratio).clamp_max(int(self._dsv4_index_topk))
-        if live_mask is not None:
-            lens = torch.where(live_mask, lens, torch.zeros_like(lens))
-        dst.copy_(lens.to(torch.int32).view(-1, 1))
+        if _fused_metadata_ready(positions, dst, live_mask):
+            from sglang.srt.hardware_backend.npu.attention.dsv41_win_meta import (
+                fill_cmp_lengths,
+            )
+
+            fill_cmp_lengths(
+                positions, live_mask, dst, ratio, int(self._dsv4_index_topk)
+            )
+            return
+        # Strided or unexpected-dtype buffers keep the elementwise chain.
+        _fill_cmp_lengths_torch(
+            positions=positions,
+            live_mask=live_mask,
+            dst=dst,
+            ratio=ratio,
+            index_topk=int(self._dsv4_index_topk),
+        )
 
     def _dsv41_attention_kernel_metadata(self, forward_batch: ForwardBatch) -> dict:
         """Prepare per-row geometry and dispatch tables for the active attention ABI."""
