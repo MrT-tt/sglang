@@ -2359,6 +2359,80 @@ class LowRatioCompressAscendBackendMixin:
             kept[key] = value
         return kept
 
+    def _dsv41_variant_lens(self, kv_lens: torch.Tensor, ratios: list):
+        """``kv // r`` and ``kv % r`` for every ratio, in one launch.
+
+        Returns ``[len(ratios), n]`` int32 tables, or ``(None, None)`` during
+        graph capture, when callers must fall back.  The tables come from a
+        per-shape scratch buffer: callers consume them in the same launch
+        window, and reusing them keeps the allocator off the per-forward path.
+        """
+        if not fused_ready():
+            return None, None
+        from sglang.srt.hardware_backend.npu.attention.dsv41_index_lens import (
+            fill_ratio_lens,
+        )
+
+        key = tuple(ratios)
+        if getattr(self, "_dsv41_ratio_key", None) != key:
+            self._dsv41_ratio_tensor = torch.tensor(
+                list(key), dtype=torch.int32, device=kv_lens.device
+            )
+            self._dsv41_ratio_key = key
+        n_rows = int(kv_lens.numel())
+        with_residual = any(ratio != 1 for ratio in key)
+        seqused = self._dsv41_scratch(
+            ("seqused", len(key), n_rows),
+            (len(key), n_rows),
+            kv_lens.device,
+        )
+        residual = None
+        if with_residual:
+            residual = self._dsv41_scratch(
+                ("residual", len(key), n_rows),
+                (len(key), n_rows),
+                kv_lens.device,
+            )
+        fill_ratio_lens(kv_lens, self._dsv41_ratio_tensor, seqused, residual)
+        return seqused, residual
+
+    def _dsv41_scratch(self, key, shape, device) -> torch.Tensor:
+        """Per-shape int32 scratch buffer, reallocated only when the shape moves."""
+        buffers = self.__dict__.get("_dsv41_scratch_buffers")
+        if buffers is None:
+            buffers = self._dsv41_scratch_buffers = {}
+        buffer = buffers.get(key)
+        if buffer is None or buffer.shape != tuple(shape):
+            buffer = torch.empty(tuple(shape), dtype=torch.int32, device=device)
+            buffers[key] = buffer
+        return buffer
+
+    def _dsv41_visible_blocks(
+        self, positions: torch.Tensor, candidate_ratio: int, block: int
+    ) -> torch.Tensor:
+        """Visible block bound per row, ``floor((pos + w) / w)`` clamped."""
+        width = int(candidate_ratio) * int(block)
+        topk_blocks = int(self._dsv41_candidate_topk_blocks)
+        if fused_ready():
+            from sglang.srt.hardware_backend.npu.attention.dsv41_index_lens import (
+                fill_visible_blocks,
+            )
+
+            n_rows = int(positions.numel())
+            out = self._dsv41_scratch(
+                ("visible_blocks", n_rows), (n_rows, 1), positions.device
+            )
+            fill_visible_blocks(
+                positions, out, block_width=width, topk_blocks=topk_blocks
+            )
+            return out
+        visible = (
+            torch.div(positions.reshape(-1) + width, width, rounding_mode="floor")
+            .clamp_min(1)
+            .clamp_max(topk_blocks)
+        )
+        return visible.to(torch.int32).view(-1, 1)
+
     def _dsv41_index_dispatch_metadata(
         self,
         *,
@@ -2375,17 +2449,44 @@ class LowRatioCompressAscendBackendMixin:
         instead of relying on ``ForwardMetadata`` side effects.
         """
         ds41 = _ds41_ops()
+        low_ratios = self._dsv41_low_ratios()
+        candidate_ratio = self._dsv41_candidate_ratio()
+        variants = list(low_ratios)
+        if candidate_ratio is not None and candidate_ratio not in variants:
+            variants.append(candidate_ratio)
+        seqused_lens, residual_lens = self._dsv41_variant_lens(kv_lens, variants)
+        slot = {ratio: index for index, ratio in enumerate(variants)}
+        # Fallback (capture, or an off-NPU device) derives these per ratio;
+        # cache them so a ratio read twice -- the candidate ratio is -- pays one
+        # derivation, not two.
+        derived: dict = {}
+
+        def seqused_of(ratio: int) -> torch.Tensor:
+            if seqused_lens is not None:
+                return seqused_lens[slot[ratio]]
+            entry = ("seq", ratio)
+            if entry not in derived:
+                derived[entry] = (kv_lens // ratio).to(torch.int32)
+            return derived[entry]
+
+        def residual_of(ratio: int):
+            if ratio == 1:
+                return None
+            if residual_lens is not None:
+                return residual_lens[slot[ratio]]
+            entry = ("res", ratio)
+            if entry not in derived:
+                derived[entry] = (kv_lens % ratio).to(torch.int32)
+            return derived[entry]
+
         out: dict = {}
-        for ratio in self._dsv41_low_ratios():
-            cmp_lens = (kv_lens // ratio).to(torch.int32)
+        for ratio in low_ratios:
             out[f"c{ratio}a_qli_metadata"] = ds41.quant_lightning_indexer_metadata_dsl(
                 cu_seqlens_q=cu_seqlens_q,
                 seqused_q=None,
-                seqused_k=cmp_lens,
+                seqused_k=seqused_of(ratio),
                 # mask_mode=3 + cmp_ratio != 1 requires the residual (README).
-                cmp_residual_k=(
-                    None if ratio == 1 else (kv_lens % ratio).to(torch.int32)
-                ),
+                cmp_residual_k=residual_of(ratio),
                 batch_size=batch_size,
                 num_heads_q=self._dsv4_index_n_heads,
                 num_heads_k=1,
@@ -2396,7 +2497,6 @@ class LowRatioCompressAscendBackendMixin:
                 layout_q="TND",
                 layout_k="PA_BBND",
             )
-        candidate_ratio = self._dsv41_candidate_ratio()
         if candidate_ratio is None:
             return out
         block = int(self._dsv41_candidate_block_size)
@@ -2406,19 +2506,14 @@ class LowRatioCompressAscendBackendMixin:
                 f"candidate_topk_blocks/candidate_block_size "
                 f"({self._dsv41_candidate_topk_blocks}/{block})."
             )
-        cmp_lens = (kv_lens // candidate_ratio).to(torch.int32)
         # Level one publishes blocks, so its dispatch table is a separate
         # instance from the plain per-ratio one.
         out[f"c{candidate_ratio}a_qli_candidate_metadata"] = (
             ds41.quant_lightning_indexer_metadata_dsl(
                 cu_seqlens_q=cu_seqlens_q,
                 seqused_q=None,
-                seqused_k=cmp_lens,
-                cmp_residual_k=(
-                    None
-                    if candidate_ratio == 1
-                    else (kv_lens % candidate_ratio).to(torch.int32)
-                ),
+                seqused_k=seqused_of(candidate_ratio),
+                cmp_residual_k=residual_of(candidate_ratio),
                 batch_size=batch_size,
                 num_heads_q=self._dsv4_index_n_heads,
                 num_heads_k=1,
@@ -2434,21 +2529,15 @@ class LowRatioCompressAscendBackendMixin:
         )
         if self._dsv41_has_candidate_consumers():
             # QSLI only needs a scheduling bound: the visible block count per row.
-            visible_blocks = (
-                torch.div(
-                    positions.reshape(-1) + candidate_ratio * block,
-                    candidate_ratio * block,
-                    rounding_mode="floor",
-                )
-                .clamp_min(1)
-                .clamp_max(self._dsv41_candidate_topk_blocks)
+            visible_blocks = self._dsv41_visible_blocks(
+                positions, candidate_ratio, block
             )
             out[f"c{candidate_ratio}a_qsli_metadata"] = (
                 ds41.quant_sparse_lightning_indexer_metadata_dsl(
-                    candidate_block_length=visible_blocks.to(torch.int32).view(-1, 1),
+                    candidate_block_length=visible_blocks,
                     cu_seqlens_q=cu_seqlens_q,
                     seqused_q=None,
-                    seqused_k=(kv_lens // candidate_ratio).to(torch.int32),
+                    seqused_k=seqused_of(candidate_ratio),
                     cmp_residual_k=None,
                     batch_size=batch_size,
                     num_heads_q=self._dsv4_index_n_heads,
